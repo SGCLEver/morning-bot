@@ -837,9 +837,9 @@ def evening():
         blocks.append("✅ Сделано: пока ничего не отмечено")
 
     tomorrow = d0 + timedelta(days=1)
-    timed = sorted([t for t in tasks if due_date(t) == tomorrow and due_time(t)], key=sort_key)
-    if timed:
-        blocks.append("<b>📅 ЗАВТРА ПО ВРЕМЕНИ</b>\n" + quote([task_line(t) for t in timed]))
+    tomorrow_tasks = sorted((t for t in tasks if due_date(t) == tomorrow), key=sort_key)
+    if tomorrow_tasks:
+        blocks.append("<b>📅 ДЕЛА НА ЗАВТРА</b>\n" + quote([task_line(t) for t in tomorrow_tasks]))
 
     if soon:
         lines = [f"🔴 {esc(strip_dedl(t['content']))}\n      {left_plate((dl - d0).days)} · {fmt_day(dl)}"
