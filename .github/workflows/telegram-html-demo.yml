@@ -27,6 +27,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, re
+          from datetime import timedelta
           from pathlib import Path
           from types import ModuleType
 
@@ -38,6 +39,14 @@ jobs:
           bot.wait_until = lambda _: None
           bot.paused = lambda _: False
           reports = []
+          tasks = []
+          original_td_all = bot.td_all
+          def td_all(path, *args, **kwargs):
+              result = original_td_all(path, *args, **kwargs)
+              if path == '/tasks':
+                  tasks[:] = result
+              return result
+          bot.td_all = td_all
           bot.send = lambda text, keyboard=None, **_: reports.append((text, keyboard)) or {'message_id': 0}
           original_mail_block = bot.mail_block
           def mail_block(*args, **kwargs):
@@ -53,24 +62,39 @@ jobs:
           text, keyboard = reports[0]
           parts = []
           table_added = False
+          completed = ''
+          tomorrow = bot.today() + timedelta(days=1)
+          active, _ = bot.split_pause(tasks)
+          tomorrow_tasks = sorted((t for t in active if bot.due_date(t) == tomorrow), key=bot.sort_key)
+          priorities = {4: '🔴 P1', 3: '🟠 P2', 2: '🔵 P3', 1: '⚪ P4'}
           for section in text.split('\n\n'):
               first, _, body = section.partition('\n')
               heading = re.fullmatch(r'<b>(.*?)</b>', first)
               title = heading[1] if heading else ''
+              if title.startswith('✅ СДЕЛАНО'):
+                  lines = re.sub(r'</?blockquote>', '', body).splitlines()
+                  items = ''.join(f'<li>{line}</li>' for line in lines if line.strip())
+                  if items:
+                      completed = '<details><summary>' + title.replace('СДЕЛАНО', 'Сделано') + '</summary><ul>' + items + '</ul></details>'
+                      continue
+              title = (title.replace('ДЕЛА НА ЗАВТРА', 'Дела на завтра')
+                       .replace('СКОРО СДАВАТЬ', 'Скоро сдавать').replace('ОСТАЛОСЬ', 'Осталось'))
               if title:
                   tag = 'h1' if not parts else 'h2'
                   parts.append(f'<{tag}>{title}</{tag}>')
               else:
                   body = section
-              if 'ДЕЛА НА ЗАВТРА' in title:
+              if 'Дела на завтра' in title:
                   rows = []
-                  for line in re.sub(r'</?blockquote>', '', body).splitlines():
-                      timed = re.match(r'^(?:🎥|⏰) <b><code>([^<]+)</code></b>\s+', line)
-                      when = timed[1] if timed else 'Без времени'
-                      task = line[timed.end():] if timed else line
-                      rows.append(f'<tr><td>{when}</td><td>{task}</td></tr>')
+                  for task in tomorrow_tasks:
+                      when = bot.due_time(task) or '—'
+                      priority = priorities.get(task.get('priority', 1), '—')
+                      name = bot.esc(bot.strip_dedl(task['content']))
+                      if task.get('priority') == 4:
+                          name = '<b>' + name + '</b>'
+                      rows.append(f'<tr><td>{when} · {priority}</td><td>{name}</td></tr>')
                   if rows:
-                      parts.append('<table bordered><tr><th>Когда</th><th>Дело</th></tr>' + ''.join(rows) + '</table>')
+                      parts.append('<table bordered><tr><th>Время · приоритет</th><th>Дело</th></tr>' + ''.join(rows) + '</table>')
                       table_added = True
                   continue
               blocks = re.split(r'(<blockquote>.*?</blockquote>)', body, flags=re.S)
@@ -95,6 +119,8 @@ jobs:
               if pending:
                   parts.append('<ul>' + ''.join(f'<li>{item}</li>' for item in pending) + '</ul>')
               parts = [part for part in parts if 'Нажми на дело' not in part]
+          if completed:
+              parts.append(completed)
           parts.insert(1, '<p><i>Пробная сводка на ' + bot.now().strftime('%H:%M') + '.</i></p><hr/>')
           try:
               result = bot.tg('sendRichMessage', chat_id=os.environ['TELEGRAM_CHAT_ID'],
