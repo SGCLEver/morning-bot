@@ -1,42 +1,107 @@
-name: One-time Telegram HTML demo
+name: Real evening report HTML preview
 on:
   push:
     branches: [demo/telegram-html-dec02]
     paths: [.github/workflows/telegram-html-demo.yml]
-permissions: {}
+permissions:
+  contents: read
 jobs:
   send:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 8
     steps:
-      - name: Send a sample to the configured Telegram chat
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Send the current evening report once
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TODOIST_TOKEN: ${{ secrets.TODOIST_TOKEN }}
+          MAILRU_EMAIL: ${{ secrets.MAILRU_EMAIL }}
+          MAILRU_APP_PASSWORD: ${{ secrets.MAILRU_APP_PASSWORD }}
+          MAIL_VIP: ${{ vars.MAIL_VIP }}
+          MAIL_BLOCK: ${{ vars.MAIL_BLOCK }}
+          MAIL_KEYWORDS: ${{ vars.MAIL_KEYWORDS }}
         run: |
           python3 - <<'PY'
-          import json, os, urllib.request, urllib.error
-          html = '''<h1>☀️ День под рукой</h1>
-          <p>Пробная сводка. Все дела здесь вымышлены.</p><hr/>
-          <h2>Сегодня</h2>
-          <table><tr><th>Когда</th><th>Что сделать</th></tr>
-          <tr><td>16:30</td><td>Консультация по истории</td></tr>
-          <tr><td>Без времени</td><td>Разобрать один пробник</td></tr></table>
-          <h2>Почта</h2><p>📬 В примере новых важных писем нет.</p>
-          <details><summary>На завтра</summary><ul><li>Повторить термины</li><li>Подготовить вопросы к зачёту</li></ul></details>'''
-          payload = {'chat_id': os.environ['TELEGRAM_CHAT_ID'], 'disable_notification': True,
-                     'rich_message': {'html': html}}
-          url = 'https://api.telegram.org/bot' + os.environ['TELEGRAM_TOKEN'] + '/sendRichMessage'
-          req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                       headers={'Content-Type': 'application/json'})
+          import os, re
+          from pathlib import Path
+          from types import ModuleType
+
+          bot = ModuleType('bot_preview')
+          source = Path('bot.py').read_text()
+          guard = 'if now().hour < 20:'
+          assert source.count(guard) == 1, 'Evening report guard changed'
+          exec(compile(source.replace(guard, 'if False:'), 'bot.py', 'exec'), bot.__dict__)
+          bot.wait_until = lambda _: None
+          bot.paused = lambda _: False
+          reports = []
+          bot.send = lambda text, keyboard=None, **_: reports.append((text, keyboard)) or {'message_id': 0}
+          original_mail_block = bot.mail_block
+          def mail_block(*args, **kwargs):
+              return original_mail_block(*args, **kwargs) or '<b>📬 Почта</b>\nНет новых важных писем или проверка недоступна.'
+          bot.mail_block = mail_block
           try:
-              with urllib.request.urlopen(req, timeout=20) as response:
-                  result = json.load(response)['result']
-          except urllib.error.HTTPError as error:
-              raise SystemExit('Telegram HTTP status: ' + str(error.code))
-          except urllib.error.URLError:
-              raise SystemExit('Telegram connection failed')
-          blocks = [b['type'] for b in result.get('rich_message', {}).get('blocks', [])]
-          print('Telegram accepted message', result['message_id'], '; blocks:', ', '.join(blocks))
-          assert {'heading', 'table', 'details'} <= set(blocks)
+              bot.evening()
+          except Exception as error:
+              raise SystemExit('Could not generate the evening report: ' + type(error).__name__) from None
+          if not reports:
+              raise SystemExit('No evening report generated')
+
+          text, keyboard = reports[0]
+          parts = []
+          table_added = False
+          for section in text.split('\n\n'):
+              first, _, body = section.partition('\n')
+              heading = re.fullmatch(r'<b>(.*?)</b>', first)
+              title = heading[1] if heading else ''
+              if title:
+                  tag = 'h1' if not parts else 'h2'
+                  parts.append(f'<{tag}>{title}</{tag}>')
+              else:
+                  body = section
+              if 'ДЕЛА НА ЗАВТРА' in title:
+                  rows = []
+                  for line in re.sub(r'</?blockquote>', '', body).splitlines():
+                      timed = re.match(r'^(?:🎥|⏰) <b><code>([^<]+)</code></b>\s+', line)
+                      when = timed[1] if timed else 'Без времени'
+                      task = line[timed.end():] if timed else line
+                      rows.append(f'<tr><td>{when}</td><td>{task}</td></tr>')
+                  if rows:
+                      parts.append('<table bordered><tr><th>Когда</th><th>Дело</th></tr>' + ''.join(rows) + '</table>')
+                      table_added = True
+                  continue
+              blocks = re.split(r'(<blockquote>.*?</blockquote>)', body, flags=re.S)
+              for block in blocks:
+                  if block.startswith('<blockquote>'):
+                      lines = block[len('<blockquote>'):-len('</blockquote>')].splitlines()
+                      items = []
+                      for line in lines:
+                          if line.startswith(' ') and items:
+                              items[-1] += '<br>' + line.strip()
+                          elif line.strip():
+                              items.append(line.strip())
+                      if items:
+                          parts.append('<ul>' + ''.join(f'<li>{item}</li>' for item in items) + '</ul>')
+                  elif block.strip():
+                      parts.append('<p>' + block.strip().replace('\n', '<br>') + '</p>')
+          if not table_added:
+              parts.append('<h2>📅 Дела на завтра</h2><table bordered><tr><th>Когда</th><th>Дело</th></tr><tr><td>—</td><td>На завтра дел нет</td></tr></table>')
+          if keyboard:
+              pending = [bot.esc(button['text'].removeprefix('✅ ')) for row in keyboard for button in row
+                         if button.get('callback_data', '').startswith('t:')]
+              if pending:
+                  parts.append('<ul>' + ''.join(f'<li>{item}</li>' for item in pending) + '</ul>')
+              parts = [part for part in parts if 'Нажми на дело' not in part]
+          parts.insert(1, '<p><i>Пробная сводка на ' + bot.now().strftime('%H:%M') + '.</i></p><hr/>')
+          try:
+              result = bot.tg('sendRichMessage', chat_id=os.environ['TELEGRAM_CHAT_ID'],
+                              disable_notification=True, rich_message={'html': ''.join(parts)})
+          except Exception as error:
+              raise SystemExit('Telegram send failed: ' + type(error).__name__ + ' ' + str(getattr(error, 'status', ''))) from None
+          tables = [block for block in result.get('rich_message', {}).get('blocks', []) if block['type'] == 'table']
+          assert tables and all(table.get('is_bordered') for table in tables), 'Telegram did not confirm table borders'
+          print('Telegram accepted message', result['message_id'], 'with bordered table')
           PY
