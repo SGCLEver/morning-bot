@@ -93,6 +93,12 @@ def log(*a):
 
 
 # ---------- HTTP ----------
+class APIError(RuntimeError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 def http(method, url, headers=None, data=None, timeout=70):
     body = None
     headers = dict(headers or {})
@@ -114,7 +120,7 @@ def http(method, url, headers=None, data=None, timeout=70):
             if e.code in (429, 500, 502, 503, 504) and attempt < 2:
                 time.sleep(3 * (attempt + 1))
                 continue
-            raise RuntimeError(f"{method} {url.split('?')[0]} -> {e.code}: {e.read()[:300]!r}")
+            raise APIError(e.code, f"{method} {urllib.parse.urlsplit(url).hostname} -> {e.code}: {e.read()[:300]!r}")
         except (urllib.error.URLError, TimeoutError):
             if attempt < 2:
                 time.sleep(3 * (attempt + 1))
@@ -131,7 +137,18 @@ def tg(method, **params):
     return res["result"]
 
 
-def send(text, keyboard=None, silent=False):
+def send(text, keyboard=None, silent=False, *, rich_html=None):
+    if rich_html:
+        rich_params = dict(chat_id=TG_CHAT, rich_message={"html": rich_html},
+                           disable_notification=silent)
+        if keyboard:
+            rich_params["reply_markup"] = {"inline_keyboard": keyboard}
+        try:
+            return tg("sendRichMessage", **rich_params)
+        except APIError as error:
+            if error.status not in (400, 404):
+                raise
+            log(f"Telegram отклонил Rich HTML (HTTP {error.status})")
     params = dict(chat_id=TG_CHAT, text=text, parse_mode="HTML",
                   link_preview_options={"is_disabled": True}, disable_notification=silent)
     if keyboard:
@@ -800,6 +817,45 @@ def short(s, n=38):
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def evening_html(block):
+    """Переносит текстовый раздел сводки в блоки Rich HTML."""
+    first, _, body = block.partition("\n")
+    heading = re.fullmatch(r"<b>(.*?)</b>", first)
+    parts = [f"<h3>{heading[1]}</h3>"] if heading else []
+    if not heading:
+        body = block
+    for part in re.split(r"(<blockquote>.*?</blockquote>)", body, flags=re.S):
+        if part.startswith("<blockquote>"):
+            items = []
+            for line in part[len("<blockquote>"):-len("</blockquote>")].splitlines():
+                if line.startswith(" ") and items:
+                    items[-1] += "<br>" + line.strip()
+                elif line.strip():
+                    items.append(line.strip())
+            if items:
+                parts.append("<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>")
+        elif part.strip():
+            parts.append("<p>" + part.strip().replace("\n", "<br>") + "</p>")
+    return "".join(parts)
+
+
+def tomorrow_table(tasks):
+    if not tasks:
+        return "<h2>📅 Дела на завтра</h2><p>Пока нет задач.</p>"
+    dots = {4: "🔴", 3: "🟠", 2: "🔵"}
+    rows = []
+    for task in tasks:
+        when = due_time(task) or "—"
+        dot = dots.get(task.get("priority"))
+        if dot:
+            when += " " + dot
+        name = esc(strip_dedl(task["content"]))
+        rows.append(f"<tr><td>{when}</td><td>{name}</td></tr>")
+    return ("<h2>📅 Дела на завтра</h2>"
+            "<table bordered><tr><th>Время</th><th>Дело</th></tr>"
+            + "".join(rows) + "</table>")
+
+
 def evening():
     wait_until(EVENING_AT)
     # Если внешний будильник запустил workflow ночью, не отправляем вечерний итог — ждём вечера.
@@ -827,49 +883,61 @@ def evening():
     except Exception as e:
         log("weather:", e)
     blocks = ["\n".join(head)]
+    rich = [f"<h1>{head[0][3:-4]}</h1>", evening_html("\n".join(head[1:]))]
 
     if done:
         lines = [task_line({"content": t.get("content", "")}) for t in done[:10]]
         if len(done) > 10:
             lines.append(f"<i>…и ещё {len(done) - 10}</i>")
-        blocks.append(f"<b>✅ СДЕЛАНО · {len(done)}</b>\n" + quote(lines))
+        blocks.append(f"<b>✅ Сделано · {len(done)}</b>\n" + quote(lines))
+        completed_html = (f"<details><summary>✅ Сделано · {len(done)}</summary>"
+                          + evening_html(quote(lines)) + "</details>")
     else:
         blocks.append("✅ Сделано: пока ничего не отмечено")
+        completed_html = "<p>✅ Пока нет выполненных задач.</p>"
 
     tomorrow = d0 + timedelta(days=1)
     tomorrow_tasks = sorted((t for t in tasks if due_date(t) == tomorrow), key=sort_key)
+    rich.append(tomorrow_table(tomorrow_tasks))
     if tomorrow_tasks:
         blocks.append("<b>📅 ДЕЛА НА ЗАВТРА</b>\n" + quote([task_line(t) for t in tomorrow_tasks]))
 
     if soon:
         lines = [f"🔴 {esc(strip_dedl(t['content']))}\n      {left_plate((dl - d0).days)} · {fmt_day(dl)}"
                  for dl, t in soon]
-        blocks.append("<b>🎯 СКОРО СДАВАТЬ</b>\n" + quote(lines))
+        blocks.append("<b>🎯 Скоро сдавать</b>\n" + quote(lines))
+        rich.append(evening_html(blocks[-1]))
 
     if d0.weekday() == 6:
-        blocks.append(weekly_stats(d0))
+        blocks.append(weekly_stats(d0).replace("НЕДЕЛЯ", "Неделя"))
+        rich.append(evening_html(blocks[-1]))
 
     # почта, пришедшая после утренней сводки
     h, mnt = map(int, MORNING_AT.split(":"))
     mb = mail_block(datetime(d0.year, d0.month, d0.day, h, mnt, tzinfo=TZ))
-    if mb:
-        blocks.append(mb)
+    mb = mb or "✉️ Почта: проверка не настроена"
+    if mb.startswith("✉️ Почта: "):
+        mb = "<b>✉️ Почта</b>\n" + mb.removeprefix("✉️ Почта: ")
+    blocks.append(mb.replace("ПОЧТА", "Почта", 1))
+    rich.extend(("<hr/>", evening_html(blocks[-1]), "<hr/>", completed_html))
 
     if not left:
         blocks.append("🎉 Все дела на сегодня закрыты")
-        send("\n\n".join(blocks))
+        rich.append(evening_html(blocks[-1]))
+        send("\n\n".join(blocks), rich_html="".join(rich))
         if d0.weekday() == 6:
             send(week_plan(tasks, d0 + timedelta(days=1)))
         return
 
     # сами дела показаны кнопками ниже, отдельным списком не дублируем
-    blocks.append(f"<b>⏳ ОСТАЛОСЬ · {len(left)}</b>\n"
+    blocks.append(f"<b>⏳ Осталось · {len(left)}</b>\n"
                   "<i>Отмеченное ✅ перенесу на завтра. Нажми на дело, чтобы оставить его на месте ✖️</i>")
     shown = left[:40]
     kb = [[{"text": "✅ " + short(t["content"]), "callback_data": "t:" + t["id"]}] for t in shown]
     kb.append([{"text": "➡️ Перенести на завтра", "callback_data": "go:" + d0.isoformat()}])
     kb.append([{"text": "Ничего не переносить", "callback_data": "no"}])
-    msg = send("\n\n".join(blocks), kb)
+    rich.append(evening_html(blocks[-1]))
+    send("\n\n".join(blocks), kb, rich_html="".join(rich))
     if d0.weekday() == 6:
         send(week_plan(tasks, d0 + timedelta(days=1)))
 
