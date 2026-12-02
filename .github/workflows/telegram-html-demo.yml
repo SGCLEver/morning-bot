@@ -1,0 +1,42 @@
+name: One-time Telegram HTML demo
+on:
+  push:
+    branches: [demo/telegram-html-dec02]
+    paths: [.github/workflows/telegram-html-demo.yml]
+permissions: {}
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send a sample to the configured Telegram chat
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+          html = '''<h1>☀️ День под рукой</h1>
+          <p>Пробная сводка. Все дела здесь вымышлены.</p><hr/>
+          <h2>Сегодня</h2>
+          <table><tr><th>Когда</th><th>Что сделать</th></tr>
+          <tr><td>16:30</td><td>Консультация по истории</td></tr>
+          <tr><td>Без времени</td><td>Разобрать один пробник</td></tr></table>
+          <h2>Почта</h2><p>📬 В примере новых важных писем нет.</p>
+          <details><summary>На завтра</summary><ul><li>Повторить термины</li><li>Подготовить вопросы к зачёту</li></ul></details>'''
+          payload = {'chat_id': os.environ['TELEGRAM_CHAT_ID'], 'disable_notification': True,
+                     'rich_message': {'html': html}}
+          url = 'https://api.telegram.org/bot' + os.environ['TELEGRAM_TOKEN'] + '/sendRichMessage'
+          req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                       headers={'Content-Type': 'application/json'})
+          try:
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  result = json.load(response)['result']
+          except urllib.error.HTTPError as error:
+              raise SystemExit('Telegram HTTP status: ' + str(error.code))
+          except urllib.error.URLError:
+              raise SystemExit('Telegram connection failed')
+          blocks = [b['type'] for b in result.get('rich_message', {}).get('blocks', [])]
+          print('Telegram accepted message', result['message_id'], '; blocks:', ', '.join(blocks))
+          assert {'heading', 'table', 'details'} <= set(blocks)
+          PY
